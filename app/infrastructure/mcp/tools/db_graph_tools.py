@@ -1036,4 +1036,404 @@ def register_db_graph_tools(mcp: MCPServer) -> None:
             logger.error(f"Error fetching document metadata: {e}")
             return f"Error fetching document metadata: {str(e)}"
 
+    @mcp.tool()
+    async def search_project_documents(
+        project_id: str,
+        query: str,
+        document_id: Optional[str] = None,
+        top_k: int = 5,
+    ) -> str:
+        """
+        Performs semantic vector search across document text chunks in the project using Neo4j vector embeddings.
+        Returns the most relevant text passages with 1-hop surrounding sliding-window context,
+        chunk indices, document IDs, and similarity scores.
+
+        Use this tool whenever the user asks about:
+        - Project scope, overview, objectives, in-scope/out-of-scope items
+        - Use cases, user stories, workflows, functional descriptions from uploaded documents
+        - Architectural narratives, security requirements, technical specifications, or section text
+
+        Args:
+            project_id: The UUID of the active project.
+            query: The natural language search query or keywords.
+            document_id: Optional UUID of a specific document to restrict search.
+            top_k: Number of relevant chunk windows to return (default 5, max 10).
+        """
+        logger.info(f"[mcp: search_project_documents] Searching project '{project_id}' for query: '{query}'")
+        try:
+            from app.application.use_cases.knowledge_ingestion_use_cases import document_ingestion_use_case
+            top_k = min(max(1, top_k), 10)
+            results = await document_ingestion_use_case.search_document_knowledge(
+                query_text=query,
+                project_id=project_id,
+                top_k=top_k,
+                document_id=document_id,
+            )
+            if not results:
+                return f"No document passages found matching '{query}' with similarity > 0.6."
+
+            output_lines = [f"Found {len(results)} relevant document passage(s) for '{query}':\n"]
+            for idx, r in enumerate(results, 1):
+                doc_id = r.get("document_id", "Unknown")
+                chunk_idx = r.get("chunk_index", 0)
+                sim = r.get("similarity", 0.0)
+                meta = r.get("metadata", {})
+                filename = meta.get("filename") if isinstance(meta, dict) else None
+                sec_path = meta.get("section_path") if isinstance(meta, dict) else None
+
+                header = f"=== Passage {idx} [Document: {filename or doc_id} | Chunk {chunk_idx} | Similarity: {sim:.3f}] ==="
+                if sec_path:
+                    header += f"\nSection: {sec_path}"
+                output_lines.append(header)
+                output_lines.append(r.get("content", "").strip())
+                output_lines.append("")
+
+            return "\n".join(output_lines)
+        except Exception as e:
+            logger.error(f"Error in search_project_documents: {e}")
+            return f"Error searching project documents: {str(e)}"
+
+    @mcp.tool()
+    async def get_document_chunks(
+        document_id: str,
+        start_chunk: int = 0,
+        end_chunk: int = 3,
+    ) -> str:
+        """
+        Retrieves raw sequential text chunks for a specific document from Neo4j.
+        Useful for reading consecutive sections (e.g., introduction, scope, appendix)
+        or inspecting an entire document passage by chunk index range.
+
+        Args:
+            document_id: UUID of the document.
+            start_chunk: 0-based starting chunk index (default 0).
+            end_chunk: 0-based ending chunk index inclusive (default 3, max span 8 chunks).
+        """
+        logger.info(f"[mcp: get_document_chunks] Fetching chunks {start_chunk}-{end_chunk} for doc '{document_id}'")
+        try:
+            start_chunk = max(0, start_chunk)
+            if end_chunk < start_chunk:
+                end_chunk = start_chunk + 2
+            if (end_chunk - start_chunk) > 8:
+                end_chunk = start_chunk + 8
+
+            cypher = """
+            MATCH (c:Chunk {document_id: $doc_id})
+            WHERE c.chunk_index >= $start_chunk AND c.chunk_index <= $end_chunk
+            RETURN c.chunk_index as idx, c.content as content, c.metadata as metadata
+            ORDER BY c.chunk_index ASC
+            """
+            records = await neo4j_graph_store.execute_query(
+                cypher,
+                {"doc_id": document_id, "start_chunk": start_chunk, "end_chunk": end_chunk}
+            )
+            if not records:
+                return f"No chunks found for document '{document_id}' in range {start_chunk}-{end_chunk}."
+
+            import json
+            chunks_out = []
+            for r in records:
+                idx = r.get("idx")
+                content = (r.get("content") or "").strip()
+                raw_meta = r.get("metadata")
+                sec_path = None
+                if raw_meta:
+                    try:
+                        m = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
+                        sec_path = m.get("section_path")
+                    except Exception:
+                        pass
+
+                header = f"--- Chunk {idx} ---"
+                if sec_path:
+                    header += f" (Section: {sec_path})"
+                chunks_out.append(f"{header}\n{content}")
+
+            return f"Retrieved {len(records)} chunk(s) for Document '{document_id}':\n\n" + "\n\n".join(chunks_out)
+        except Exception as e:
+            logger.error(f"Error getting document chunks: {e}")
+            return f"Error getting document chunks: {str(e)}"
+
+    @mcp.tool()
+    async def navigate_graph_node(
+        project_id: str,
+        node_identifier: str,
+        direction: str = "BOTH",
+        relationship_type: Optional[str] = None,
+        target_label: Optional[str] = None,
+        limit: int = 15,
+    ) -> str:
+        """
+        Interactive, step-by-step navigation of the Neo4j Knowledge Graph.
+        Given a node identifier (UUID, component name, service name, or requirement title),
+        inspects the node's full profile and returns its connected relationships and adjacent nodes
+        categorized by direction (OUTGOING vs INCOMING), complete with the adjacent nodes' descriptions.
+
+        Allows the agent to step from node to node along relationships without guessing.
+
+        Args:
+            project_id: The UUID of the active project.
+            node_identifier: UUID or name of the node to inspect (e.g. 'AuthService', 'db_user_1', 'FR-01').
+            direction: Traversal direction: 'OUTGOING', 'INCOMING', or 'BOTH' (default 'BOTH').
+            relationship_type: Optional filter by relationship type (e.g. 'DEPENDS_ON', 'CALLS', 'IMPLEMENTS', 'HAS_ENTITY').
+            target_label: Optional filter for neighbor node label (e.g. 'Component', 'Service', 'Requirement', 'DataEntity').
+            limit: Maximum connected neighbors to return (default 15).
+        """
+        logger.info(f"[mcp: navigate_graph_node] Navigating node '{node_identifier}' in project '{project_id}'")
+        try:
+            ident = node_identifier.strip()
+            direction = direction.upper().strip()
+            if direction not in ["OUTGOING", "INCOMING", "BOTH"]:
+                direction = "BOTH"
+
+            # 1. Match current node
+            node_query = """
+            MATCH (n)
+            WHERE (n.id = $ident OR toLower(n.name) = toLower($ident) OR toLower(n.title) = toLower($ident))
+              AND (n.project_id = $project_id OR n.id = $project_id OR true)
+            RETURN n.id as id, labels(n) as labels, n.name as name, n.title as title,
+                   n.description as description, properties(n) as props
+            LIMIT 1
+            """
+            node_res = await neo4j_graph_store.execute_query(node_query, {"ident": ident, "project_id": project_id})
+            if not node_res:
+                return (
+                    f"Node '{node_identifier}' not found in graph for project '{project_id}'.\n"
+                    f"Tip: Use 'find_graph_nodes(project_id=\"{project_id}\", query=\"{node_identifier}\")' to search for matching nodes."
+                )
+
+            curr = node_res[0]
+            curr_id = curr.get("id", "Unknown")
+            curr_label = (curr.get("labels") or ["Entity"])[0]
+            curr_name = curr.get("name") or curr.get("title") or curr_id
+            curr_desc = curr.get("description") or "No description provided."
+            curr_props = curr.get("props") or {}
+
+            # Format current node summary
+            filtered_props = {
+                k: v for k, v in curr_props.items()
+                if k not in ["id", "name", "title", "description", "embedding", "created_at", "updated_at", "project_id", "document_id"]
+            }
+            props_str = f" | Properties: {filtered_props}" if filtered_props else ""
+
+            output_lines = [
+                f"=== Current Node ===",
+                f"- Label: {curr_label} | Name: '{curr_name}' [ID: {curr_id}]",
+                f"- Description: {curr_desc}{props_str}",
+                "",
+                f"=== Connected Relationships & Adjacent Nodes ===",
+            ]
+
+            limit = min(max(1, limit), 30)
+
+            # 2. Outgoing connections: (curr)-[r]->(m)
+            outgoing_items = []
+            if direction in ["OUTGOING", "BOTH"]:
+                out_query = """
+                MATCH (n {id: $curr_id})-[r]->(m)
+                WHERE ($rel_type IS NULL OR type(r) = $rel_type)
+                  AND ($target_label IS NULL OR $target_label IN labels(m))
+                  AND NOT m:Project
+                RETURN type(r) as rel_type, properties(r) as rel_props,
+                       m.id as target_id, labels(m) as target_labels,
+                       coalesce(m.name, m.title, m.id) as target_name,
+                       m.description as target_desc
+                LIMIT $limit
+                """
+                out_res = await neo4j_graph_store.execute_query(
+                    out_query,
+                    {
+                        "curr_id": curr_id,
+                        "rel_type": relationship_type,
+                        "target_label": target_label,
+                        "limit": limit
+                    }
+                )
+                for row in out_res:
+                    t_lbl = (row.get("target_labels") or ["Node"])[0]
+                    t_name = row.get("target_name")
+                    t_id = row.get("target_id")
+                    t_desc = row.get("target_desc") or ""
+                    r_type = row.get("rel_type")
+                    r_props = row.get("rel_props") or {}
+                    r_meta = f" {r_props}" if r_props else ""
+                    desc_text = f" - Description: {t_desc}" if t_desc else ""
+                    outgoing_items.append(f"  -[{r_type}{r_meta}]-> ({t_lbl}: '{t_name}' [ID: {t_id}]){desc_text}")
+
+            # 3. Incoming connections: (m)-[r]->(curr)
+            incoming_items = []
+            if direction in ["INCOMING", "BOTH"]:
+                in_query = """
+                MATCH (m)-[r]->(n {id: $curr_id})
+                WHERE ($rel_type IS NULL OR type(r) = $rel_type)
+                  AND ($target_label IS NULL OR $target_label IN labels(m))
+                  AND NOT m:Project
+                RETURN type(r) as rel_type, properties(r) as rel_props,
+                       m.id as source_id, labels(m) as source_labels,
+                       coalesce(m.name, m.title, m.id) as source_name,
+                       m.description as source_desc
+                LIMIT $limit
+                """
+                in_res = await neo4j_graph_store.execute_query(
+                    in_query,
+                    {
+                        "curr_id": curr_id,
+                        "rel_type": relationship_type,
+                        "target_label": target_label,
+                        "limit": limit
+                    }
+                )
+                for row in in_res:
+                    s_lbl = (row.get("source_labels") or ["Node"])[0]
+                    s_name = row.get("source_name")
+                    s_id = row.get("source_id")
+                    s_desc = row.get("source_desc") or ""
+                    r_type = row.get("rel_type")
+                    r_props = row.get("rel_props") or {}
+                    r_meta = f" {r_props}" if r_props else ""
+                    desc_text = f" - Description: {s_desc}" if s_desc else ""
+                    incoming_items.append(f"  <-[{r_type}{r_meta}]- ({s_lbl}: '{s_name}' [ID: {s_id}]){desc_text}")
+
+            if not outgoing_items and not incoming_items:
+                output_lines.append("No connected relationships found matching the filters.")
+            else:
+                if outgoing_items:
+                    output_lines.append(f"[OUTGOING - What '{curr_name}' connects to ({len(outgoing_items)})]:")
+                    output_lines.extend(outgoing_items)
+                    output_lines.append("")
+                if incoming_items:
+                    output_lines.append(f"[INCOMING - What connects to '{curr_name}' ({len(incoming_items)})]:")
+                    output_lines.extend(incoming_items)
+                    output_lines.append("")
+
+            output_lines.append(
+                f"👉 Step-by-Step Navigation Guide: To inspect any connected node above, call 'navigate_graph_node' "
+                f"with its ID or name (e.g. node_identifier='<Target ID>')."
+            )
+
+            return "\n".join(output_lines)
+        except Exception as e:
+            logger.error(f"Error in navigate_graph_node: {e}")
+            return f"Error navigating graph node: {str(e)}"
+
+    @mcp.tool()
+    async def find_graph_nodes(
+        project_id: str,
+        query: str,
+        label: Optional[str] = None,
+        limit: int = 10,
+    ) -> str:
+        """
+        Searches for starting nodes in the project's Neo4j knowledge graph using keyword and fuzzy matching.
+        Use this tool when you need to discover entry-point entities (components, services, requirements, data entities)
+        before navigating their relationships.
+
+        Args:
+            project_id: The UUID of the active project.
+            query: Keyword to match against entity names, titles, and descriptions.
+            label: Optional label filter (e.g. 'Component', 'Service', 'Requirement', 'DataEntity', 'Actor').
+            limit: Maximum candidate nodes to return (default 10).
+        """
+        logger.info(f"[mcp: find_graph_nodes] Finding nodes in project '{project_id}' with query: '{query}'")
+        try:
+            q = query.strip()
+            limit = min(max(1, limit), 25)
+            cypher = """
+            MATCH (n)
+            WHERE (n.project_id = $project_id OR n.id = $project_id OR true)
+              AND NOT n:Project AND NOT n:Chunk
+              AND ($label IS NULL OR $label IN labels(n))
+              AND (
+                toLower(coalesce(n.name, '')) CONTAINS toLower($q)
+                OR toLower(coalesce(n.title, '')) CONTAINS toLower($q)
+                OR toLower(coalesce(n.description, '')) CONTAINS toLower($q)
+              )
+            RETURN n.id as id, labels(n) as labels,
+                   coalesce(n.name, n.title, 'Unnamed') as name,
+                   coalesce(n.description, '') as description
+            LIMIT $limit
+            """
+            records = await neo4j_graph_store.execute_query(cypher, {"project_id": project_id, "q": q, "label": label, "limit": limit})
+            if not records:
+                return f"No graph nodes found in project matching query '{query}'."
+
+            lines = [f"Found {len(records)} candidate node(s) matching '{query}':\n"]
+            for r in records:
+                lbl = (r.get("labels") or ["Entity"])[0]
+                name = r.get("name")
+                n_id = r.get("id")
+                desc = r.get("description") or "No description."
+                lines.append(f"- [{lbl}] '{name}' [ID: {n_id}]: {desc[:120]}")
+
+            lines.append(f"\n👉 Next Step: Call 'navigate_graph_node(project_id=\"{project_id}\", node_identifier=\"<ID>\")' to explore any node above.")
+            return "\n".join(lines)
+        except Exception as e:
+            logger.error(f"Error in find_graph_nodes: {e}")
+            return f"Error finding graph nodes: {str(e)}"
+
+    @mcp.tool()
+    async def trace_graph_path(
+        project_id: str,
+        start_node: str,
+        end_node: str,
+        max_hops: int = 4,
+    ) -> str:
+        """
+        Finds the shortest path and dependency chain connecting two entities in the project's knowledge graph.
+        Use this tool when you need to understand how two distant components, services, or requirements
+        are related across multiple hops (e.g., How does 'FR-01' connect to 'PostgreSQL Database'?).
+
+        Args:
+            project_id: The UUID of the active project.
+            start_node: UUID or name of the starting entity.
+            end_node: UUID or name of the destination entity.
+            max_hops: Maximum traversal depth (default 4, max 6).
+        """
+        logger.info(f"[mcp: trace_graph_path] Tracing path from '{start_node}' to '{end_node}' in project '{project_id}'")
+        try:
+            start_ident = start_node.strip()
+            end_ident = end_node.strip()
+            max_hops = min(max(1, max_hops), 6)
+
+            cypher = f"""
+            MATCH (start)
+            WHERE (start.id = $start_ident OR toLower(start.name) = toLower($start_ident) OR toLower(start.title) = toLower($start_ident))
+            MATCH (dest)
+            WHERE (dest.id = $end_ident OR toLower(dest.name) = toLower($end_ident) OR toLower(dest.title) = toLower($end_ident))
+            MATCH p = shortestPath((start)-[*..{max_hops}]-(dest))
+            RETURN [n in nodes(p) | {{id: n.id, name: coalesce(n.name, n.title, n.id), label: labels(n)[0]}}] as path_nodes,
+                   [r in relationships(p) | type(r)] as path_rels,
+                   length(p) as hop_count
+            LIMIT 1
+            """
+            records = await neo4j_graph_store.execute_query(
+                cypher,
+                {"start_ident": start_ident, "end_ident": end_ident}
+            )
+            if not records:
+                return f"No path found connecting '{start_node}' and '{end_node}' within {max_hops} hops."
+
+            row = records[0]
+            nodes = row.get("path_nodes") or []
+            rels = row.get("path_rels") or []
+            hop_count = row.get("hop_count", 0)
+
+            chain_parts = []
+            for i in range(len(nodes)):
+                n = nodes[i]
+                chain_parts.append(f"({n['label']}: '{n['name']}' [ID: {n['id']}])")
+                if i < len(rels):
+                    chain_parts.append(f"-[{rels[i]}]-")
+
+            chain_str = " ".join(chain_parts)
+            return (
+                f"Path found ({hop_count} hops):\n\n"
+                f"{chain_str}\n\n"
+                f"To inspect any intermediate node in detail, call 'navigate_graph_node'."
+            )
+        except Exception as e:
+            logger.error(f"Error in trace_graph_path: {e}")
+            return f"Error tracing graph path: {str(e)}"
+
+
 
