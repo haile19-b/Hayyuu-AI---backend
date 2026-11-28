@@ -121,7 +121,23 @@ class RecursiveTextSplitter:
         structured_chunks: List[Dict[str, Any]] = []
 
         start_char = 0
+        active_headers: List[str] = []
+        header_pattern = re.compile(
+            r"^(?:#{1,6}\s+.+|(?:[0-9]+\.)+[0-9]*\s+[A-Za-z].+|[A-Z][A-Za-z0-9\s]{2,40}:)$",
+            re.MULTILINE,
+        )
+
         for idx, chunk_text in enumerate(raw_chunks):
+            # Track header hierarchy to populate section_path breadcrumbs
+            found_headers = header_pattern.findall(chunk_text)
+            if found_headers:
+                cleaned = [re.sub(r"^#+\s*", "", h).strip() for h in found_headers if h.strip()]
+                if cleaned:
+                    active_headers = cleaned[-2:]
+
+            section_path = " > ".join(active_headers) if active_headers else ""
+            is_table = bool(re.search(r"\|.+\|\n\|[-:\s|]+\|", chunk_text))
+
             chunk_len = len(chunk_text)
             token_count = estimate_tokens(chunk_text)
             structured_chunks.append(
@@ -131,6 +147,10 @@ class RecursiveTextSplitter:
                     "token_count": token_count,
                     "start_char": start_char,
                     "end_char": start_char + chunk_len,
+                    "metadata": {
+                        "section_path": section_path,
+                        "is_table": is_table,
+                    },
                 }
             )
             start_char += max(1, chunk_len - self.chunk_overlap_chars)
@@ -257,4 +277,5 @@ def chunk_document_text(
         chunk_size_tokens=chunk_size_tokens,
         chunk_overlap_tokens=chunk_overlap_tokens,
     )
-    return splitter.split(text)
+    raw_chunks = splitter.split(text)
+    return merge_short_structured_chunks(raw_chunks, min_words=40)
