@@ -92,7 +92,7 @@ async def execute_tools_node(state: ChatAgentState) -> Dict[str, Any]:
         pre_flight = await generate_content_cascade(
             contents=gemini_contents,
             config=tool_config,
-            timeout_seconds=25.0
+            timeout_seconds=45.0
         )
 
         if pre_flight and pre_flight.function_calls:
@@ -105,8 +105,13 @@ async def execute_tools_node(state: ChatAgentState) -> Dict[str, Any]:
                 t0 = time.time()
                 call_args = dict(call.args) if call.args else {}
 
-                # 1. Enforce project_id to the actual active project (prevent LLM hallucinations)
-                call_args["project_id"] = project_id
+                # 1. Enforce project_id if accepted by tool schema (prevent LLM hallucinations)
+                tool_def = next((t for t in mcp_mgr.available_tools if t.get("name") == call.name), None)
+                tool_props = tool_def.get("input_schema", {}).get("properties", {}) if tool_def else {}
+                if "project_id" in tool_props or not tool_def:
+                    call_args["project_id"] = project_id
+                elif "project_id" in call_args and "project_id" not in tool_props:
+                    call_args.pop("project_id", None)
 
                 # 2. Auto-inject default repository if tool is a repo tool and repo is unspecified
                 if call.name in GITHUB_REPO_TOOLS:
@@ -159,9 +164,10 @@ async def execute_tools_node(state: ChatAgentState) -> Dict[str, Any]:
             current_step["result_summary"] = "No tool call was required."
 
     except Exception as tool_err:
-        logger.warning(f"[ChatAgent: execute_tools] Step '{current_step['id']}' failed: {tool_err}")
+        err_msg = f"{type(tool_err).__name__}: {tool_err or repr(tool_err)}"
+        logger.warning(f"[ChatAgent: execute_tools] Step '{current_step['id']}' failed ({err_msg})")
         current_step["status"] = "failed"
-        current_step["result_summary"] = str(tool_err)[:200]
+        current_step["result_summary"] = err_msg[:200]
 
     remaining = [s for s in investigation_plan if s.get("status") == "pending"]
     is_complete = len(remaining) == 0 or loop_count >= 8

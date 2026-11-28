@@ -50,7 +50,7 @@ def _clean_json_summary(raw_str: str) -> str:
             return json.dumps({k: v for k, v in list(data.items())[:10] if not isinstance(v, (dict, list)) or len(str(v)) < 200}, indent=2)
     except Exception:
         pass
-    return raw_str[:1500]
+    return raw_str[:5000]
 
 
 async def refine_context_node(state: ChatAgentState) -> Dict[str, Any]:
@@ -68,7 +68,7 @@ async def refine_context_node(state: ChatAgentState) -> Dict[str, Any]:
             desc = step.get("description", "")
             status = step.get("status", "completed")
             summary = step.get("result_summary") or "Completed"
-            evidence_lines.append(f"- [{status.upper()}] {sid}: {desc}")
+            evidence_lines.append(f"- [{status.upper()}] {sid}: {desc} -> {summary}")
 
     # 2. Extract and format structured tool records
     if tool_results:
@@ -86,10 +86,31 @@ async def refine_context_node(state: ChatAgentState) -> Dict[str, Any]:
     # Append structured evidence directly into the system instruction for final grounding
     system_instruction = state.get("system_instruction", "")
     if structured_evidence:
-        system_instruction += f"\n\n{structured_evidence}\n\nCRITICAL: Ground your response strictly in the above <investigation_evidence>. Present all issues, repositories, files, and findings accurately."
+        system_instruction += (
+            f"\n\n{structured_evidence}\n\n"
+            "FINAL SYNTHESIS DIRECTIVE:\n"
+            "All autonomous tool investigations, actions, and executions have fully concluded.\n"
+            "This phase is STRICTLY for streaming the final comprehensive response to the user.\n"
+            "DO NOT call any tools or emit function calls.\n"
+            "Using the verified evidence provided in <investigation_evidence>, deliver your complete, "
+            "authoritative engineering response in clean Markdown. Present all issues, repositories, files, "
+            "and recommendations accurately."
+        )
+
+    # Ensure clean synthesis_contents without function call/response structures
+    synthesis_contents = state.get("synthesis_contents")
+    if not synthesis_contents:
+        synthesis_contents = [
+            c for c in state.get("gemini_contents", [])
+            if not any(
+                hasattr(p, "function_call") or hasattr(p, "function_response")
+                for p in getattr(c, "parts", [])
+            )
+        ]
 
     return {
         "structured_evidence": structured_evidence,
         "system_instruction": system_instruction,
+        "synthesis_contents": synthesis_contents,
         "status": "evidence_refined"
     }

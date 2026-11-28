@@ -52,6 +52,7 @@ class ChatAgentState(TypedDict):
     # LLM Prompt & Contents Buffer
     system_instruction: str
     gemini_contents: List[Any]
+    synthesis_contents: Optional[List[Any]]
     
     # Final Output & Persistence
     final_response: str

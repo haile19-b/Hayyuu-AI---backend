@@ -26,7 +26,12 @@ logger = logging.getLogger("uvicorn.error")
 TOOL_KEYWORDS = (
     "issue", "pr", "pull request", "repo", "repository", "github", "git",
     "branch", "commit", "code", "file", "diff", "task", "requirement",
-    "conflict", "database", "neo4j", "subgraph"
+    "conflict", "database", "neo4j", "subgraph", "scope", "out of scope",
+    "use case", "use cases", "document", "documents", "spec", "specification",
+    "srs", "pdf", "overview", "architecture", "component", "service",
+    "dependency", "dependencies", "trace", "graph", "connect", "connection",
+    "relate", "relationship", "neighbor", "neighbors", "create", "open", "bug",
+    "inspect", "investigate", "fix", "ticket", "close", "comment", "update"
 )
 
 PLANNER_SYSTEM_PROMPT = """You are Hayyuu AI's Autonomous Engineering Planner.
@@ -40,9 +45,30 @@ CRITICAL ENGINEERING PLANNING RULES:
      Instead, plan to:
      a) Inspect repository structure or directory contents using `get_file_contents(path="")` to discover subdirectories (e.g. `backend/`, `server/`).
      b) Specifically inspect environment and config files (e.g. `backend/.env`, `.env`, `docker-compose.yaml`, `server.js`, `package.json`) using `get_file_contents`.
-2. Issue & PR Inquiries:
-   - Use `list_issues` (with state='all' or 'open') and `get_issue`.
-3. Code Architecture & Implementation:
+
+2. Document Semantic Search, Scope & Use Cases:
+   - When the user asks about project scope, in-scope/out-of-scope boundaries, main use cases, objectives, narrative specifications, or uploaded document contents:
+     DO NOT rely solely on `list_project_requirements` (which only holds database requirement rows, not document narrative).
+     Instead, ALWAYS plan to invoke `search_project_documents(query="...")` to perform semantic vector search across document text chunks.
+     If reading consecutive document chapters or sections, invoke `get_document_chunks(document_id="...")`.
+
+3. Architectural Relationships & Interactive Graph Traversal:
+   - When the user asks about system architecture, components, services, or dependency connections:
+     a) Discover starting entry nodes using `find_graph_nodes(query="...")` or by passing known names.
+     b) Actively step and explore relationships using `navigate_graph_node(node_identifier="...", direction="OUTGOING"|"INCOMING")` to inspect adjacent nodes and their descriptions without guessing.
+     c) For multi-hop dependency chains connecting two distant components or requirements, use `trace_graph_path(start_node="...", end_node="...")`.
+
+4. Action Execution & Issue/Task Creation:
+   - When the user asks to CREATE, REPORT, or OPEN an issue, task, or pull request (e.g. "inspect the issue and create an issue on github with recommendation", "open an issue", "create a task"):
+     You MUST plan a multi-step sequence containing both the inspection AND the creation action:
+     - Step 1: Inspect/gather context (e.g. using `get_file_contents`, `search_code`, or `search_project_documents`).
+     - Step 2: Invoke the action tool (e.g. `create_issue` for GitHub issues, `create_project_task` for project tasks, `create_pull_request` for PRs).
+     NEVER stop after inspection when the user explicitly ordered an issue or task to be created!
+
+5. Read-Only Issue & PR Inquiries:
+   - For listing or viewing existing issues or PRs without creating new ones, use `list_issues` (with state='all' or 'open') and `get_issue`.
+
+6. Code Architecture & Implementation:
    - Combine `search_code` and `get_file_contents` to read actual file bodies.
 
 If tools are NOT needed (e.g. conversational greetings, questions about user profile/name, or facts already fully detailed in Domain Context), output:
@@ -77,7 +103,10 @@ async def _generate_plan(
     """Generates an explicit investigation plan using the unified cascade engine."""
     q_lower = user_query.lower()
     has_keywords = any(kw in q_lower for kw in TOOL_KEYWORDS)
-    is_action_tool = action_key in ("act_search", "act_verify", "act_synthesize", "act_analyze_conflict")
+    is_action_tool = action_key in (
+        "act_search", "act_verify", "act_synthesize", "act_analyze_conflict",
+        "act_plan_tasks", "act_extract_requirements", "act_decompose"
+    )
 
     if not has_keywords and not is_action_tool:
         return {"reasoning": "Conversational query", "needs_tools": False, "steps": []}
@@ -85,17 +114,30 @@ async def _generate_plan(
     tool_names = []
     try:
         mcp_mgr = MCPClientManager.get_instance()
+        if not mcp_mgr or not mcp_mgr.available_tools:
+            mcp_mgr = MCPClientManager()
+            await mcp_mgr.connect_all()
         if mcp_mgr and mcp_mgr.available_tools:
-            tool_names = list(mcp_mgr.available_tools.keys())
-    except Exception:
-        pass
+            if isinstance(mcp_mgr.available_tools, list):
+                tool_names = [t["name"] for t in mcp_mgr.available_tools if isinstance(t, dict) and "name" in t]
+            elif isinstance(mcp_mgr.available_tools, dict):
+                tool_names = list(mcp_mgr.available_tools.keys())
+    except Exception as mcp_err:
+        logger.warning(f"[ChatAgent: deliberate] MCP tool discovery in planner: {mcp_err}")
+
+    tools_str = ", ".join(tool_names) if tool_names else (
+        "list_issues, get_issue, create_issue, update_issue, search_code, get_file_contents, "
+        "search_project_documents, get_document_chunks, navigate_graph_node, find_graph_nodes, "
+        "trace_graph_path, list_project_repositories, list_project_tasks, create_project_task, "
+        "list_pull_requests, create_pull_request"
+    )
 
     prompt_content = f"""User Query: "{user_query}"
 
 {domain_context}
 
 Available Tools:
-{tool_names if tool_names else 'list_issues, get_issue, search_code, get_file_contents, list_project_repositories, list_project_tasks, list_project_documents'}
+{tools_str}
 """
     try:
         resp = await generate_content_cascade(
@@ -105,7 +147,7 @@ Available Tools:
                 temperature=0.1,
                 response_mime_type="application/json"
             ),
-            timeout_seconds=20.0
+            timeout_seconds=35.0
         )
         if resp and resp.text:
             cleaned = resp.text.strip()
@@ -124,27 +166,11 @@ Available Tools:
                 "needs_tools": bool(steps),
                 "steps": steps
             }
+        raise RuntimeError("Planner received empty response from AI cascade")
     except Exception as plan_err:
-        logger.warning(f"[ChatAgent: deliberate] Planning generation fallback: {plan_err}")
-
-    # Fallback plan if keyword detected but LLM planning failed
-    if has_keywords:
-        default_tool = "list_issues" if "issue" in q_lower else ("search_code" if "code" in q_lower else None)
-        return {
-            "reasoning": "Keyword-triggered autonomous investigation",
-            "needs_tools": True,
-            "steps": [
-                {
-                    "id": "step_1",
-                    "description": f"Investigate information for '{user_query}'",
-                    "tool_hint": default_tool,
-                    "status": "pending",
-                    "result_summary": None
-                }
-            ]
-        }
-
-    return {"reasoning": "Direct response", "needs_tools": False, "steps": []}
+        logger.error(f"[ChatAgent: deliberate] Planning generation failed with true error: {plan_err}")
+        # Completely remove fallback planner: raise the true model error
+        raise RuntimeError(f"Planner failed to generate execution plan: {plan_err}") from plan_err
 
 
 async def deliberate_node(state: ChatAgentState) -> Dict[str, Any]:
@@ -246,6 +272,8 @@ async def deliberate_node(state: ChatAgentState) -> Dict[str, Any]:
 
     # 7. Format multi-turn conversational history for Gemini
     gemini_contents = format_history_for_genai(tier1, user_query)
+    # Maintain a clean text copy for final streaming synthesis (strictly no function calls)
+    synthesis_contents = list(gemini_contents)
 
     # 8. Plan -> Do: Formulate explicit investigation plan
     plan_data = await _generate_plan(
@@ -265,6 +293,7 @@ async def deliberate_node(state: ChatAgentState) -> Dict[str, Any]:
         "fast_lane": deliberation["fast_lane"],
         "system_instruction": system_instruction,
         "gemini_contents": gemini_contents,
+        "synthesis_contents": synthesis_contents,
         "needs_tools": needs_tools,
         "investigation_plan": steps,
         "current_plan_step_idx": 0,
