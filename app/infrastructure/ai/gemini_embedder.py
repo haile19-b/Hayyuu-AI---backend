@@ -48,15 +48,12 @@ class GeminiEmbedder:
         if not texts:
             return []
 
-        # Prefix all texts for retrieval document task
-        prefixed_texts = [f"task: search document | {t}" for t in texts]
-
         # Chunk the list of inputs into batches of 100 to comply with Gemini batch limit
         batch_size = 100
         all_embeddings = []
 
-        for i in range(0, len(prefixed_texts), batch_size):
-            batch_texts = prefixed_texts[i : i + batch_size]
+        for i in range(0, len(texts), batch_size):
+            batch_texts = texts[i : i + batch_size]
             contents = [
                 types.Content(parts=[types.Part.from_text(text=t)])
                 for t in batch_texts
@@ -69,7 +66,10 @@ class GeminiEmbedder:
                     response = self.client.models.embed_content(
                         model=self.model,
                         contents=contents,
-                        config=types.EmbedContentConfig(output_dimensionality=768),
+                        config=types.EmbedContentConfig(
+                            task_type="RETRIEVAL_DOCUMENT",
+                            output_dimensionality=768
+                        ),
                     )
                     break
                 except Exception as e:
@@ -93,7 +93,10 @@ class GeminiEmbedder:
                                         res = self.client.models.embed_content(
                                             model=self.model,
                                             contents=t,
-                                            config=types.EmbedContentConfig(output_dimensionality=768),
+                                            config=types.EmbedContentConfig(
+                                                task_type="RETRIEVAL_DOCUMENT",
+                                                output_dimensionality=768
+                                            ),
                                         )
                                         if hasattr(res, "embeddings") and res.embeddings:
                                             all_embeddings.append(list(res.embeddings[0].values))

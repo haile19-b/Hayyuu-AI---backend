@@ -91,8 +91,9 @@ async def generate_content_cascade(
             return response
         except Exception as e:
             last_error = e
+            err_desc = f"{type(e).__name__}: {e or repr(e)}"
             logger.warning(
-                f"[AI Cascade] Model '{model_name}' (attempt {idx}/{len(models_to_try)}) failed ({e}). "
+                f"[AI Cascade] Model '{model_name}' (attempt {idx}/{len(models_to_try)}) failed ({err_desc}). "
                 f"{'Cascading to next candidate...' if idx < len(models_to_try) else 'All candidates exhausted.'}"
             )
             continue
@@ -129,8 +130,9 @@ def generate_content_sync_cascade(
             return response
         except Exception as e:
             last_error = e
+            err_desc = f"{type(e).__name__}: {e or repr(e)}"
             logger.warning(
-                f"[AI Cascade Sync] Model '{model_name}' (attempt {idx}/{len(models_to_try)}) failed ({e}). "
+                f"[AI Cascade Sync] Model '{model_name}' (attempt {idx}/{len(models_to_try)}) failed ({err_desc}). "
                 f"{'Cascading to next candidate...' if idx < len(models_to_try) else 'All candidates exhausted.'}"
             )
             continue
