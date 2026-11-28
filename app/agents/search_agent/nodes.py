@@ -95,8 +95,9 @@ async def query_analysis_node(state: SearchAgentState) -> Dict[str, Any]:
         query_vector = gemini_embedder.embed_text(query_text, user_query=True)
         
         # Cypher query for native vector search + graph entity enrichment + sequential window expansion
+        pool_size = max(100, limit * 20)
         cypher = """
-        CALL db.index.vector.queryNodes('chunk_vector_index', $top_k, $query_vector) YIELD node, score
+        CALL db.index.vector.queryNodes('chunk_vector_index', $pool_size, $query_vector) YIELD node, score
         WHERE node.project_id = $project_id
           AND ($document_id IS NULL OR node.document_id = $document_id)
           AND score > 0.6
@@ -123,11 +124,13 @@ async def query_analysis_node(state: SearchAgentState) -> Dict[str, Any]:
                score as similarity,
                entities
         ORDER BY similarity DESC
+        LIMIT $top_k
         """
         
         records = await neo4j_graph_store.execute_query(
             cypher,
             {
+                "pool_size": pool_size,
                 "top_k": limit,
                 "query_vector": query_vector,
                 "project_id": project_id,

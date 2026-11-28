@@ -70,8 +70,9 @@ class DocumentIngestionUseCase:
         import json
         
         query_vector = self.embedder.embed_text(query_text)
+        pool_size = max(100, top_k * 20)
         cypher = """
-        CALL db.index.vector.queryNodes('chunk_vector_index', $top_k, $query_vector) YIELD node, score
+        CALL db.index.vector.queryNodes('chunk_vector_index', $pool_size, $query_vector) YIELD node, score
         WHERE node.project_id = $project_id
           AND ($document_id IS NULL OR node.document_id = $document_id)
           AND score > 0.6
@@ -87,10 +88,12 @@ class DocumentIngestionUseCase:
                node.metadata as metadata,
                score as similarity
         ORDER BY similarity DESC
+        LIMIT $top_k
         """
         records = await neo4j_graph_store.execute_query(
             cypher,
             {
+                "pool_size": pool_size,
                 "top_k": top_k,
                 "query_vector": query_vector,
                 "project_id": project_id,
