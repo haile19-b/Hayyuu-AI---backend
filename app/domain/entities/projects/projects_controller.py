@@ -122,6 +122,21 @@ class ProjectsController:
         return {"success": False, "error": str(e)}
 
     @staticmethod
+    async def update_suggestion_status(project_id: str, suggestion_id: str, body, credentials: dict) -> dict:
+      try:
+        user_id = credentials.get("id") if credentials else None
+        if not user_id:
+            return {"success": False, "error": "Unauthorized"}
+        return await ProjectsService.update_suggestion_status(
+            project_id=project_id,
+            suggestion_id=suggestion_id,
+            status=body.status,
+            user_id=user_id
+        )
+      except Exception as e:
+        return {"success": False, "error": str(e)}
+
+    @staticmethod
     async def create_requirement(project_id: str, body, credentials: dict) -> dict:
       try:
         user_id = credentials.get("id") if credentials else None
@@ -204,7 +219,8 @@ class ProjectsController:
             description=body.description,
             requirement_id=body.requirementId,
             priority=body.priority,
-            status=body.status
+            status=body.status,
+            approval_status=body.approvalStatus
         )
       except Exception as e:
         return {"success": False, "error": str(e)}
@@ -246,7 +262,9 @@ class ProjectsController:
             project_id=project_id,
             conflict_id=conflict_id,
             user_id=user_id,
-            status=body.status
+            status=body.status,
+            resolution_note=getattr(body, "resolutionNote", None),
+            resolved_winner_id=getattr(body, "resolvedWinnerId", None)
         )
       except Exception as e:
         return {"success": False, "error": str(e)}

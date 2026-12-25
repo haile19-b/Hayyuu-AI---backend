@@ -2,7 +2,7 @@ from typing import Optional
 from app.core.database import prisma
 from prisma.enums import (
     ConflictStatus, ProjectStatus, RequirementType, RequirementPriority, RequirementStatus,
-    TaskPriority, TaskStatus, TaskSource, TaskApprovalStatus
+    TaskPriority, TaskStatus, TaskSource, TaskApprovalStatus, SuggestionStatus
 )
 
 class ProjectsService:
@@ -234,6 +234,32 @@ class ProjectsService:
             return {"success": False, "error": str(e)}
 
     @staticmethod
+    async def update_suggestion_status(project_id: str, suggestion_id: str, status: SuggestionStatus, user_id: str) -> dict:
+        try:
+            # Verify project ownership
+            project = await prisma.project.find_unique(where={"id": project_id})
+            if not project:
+                return {"success": False, "error": "Project not found"}
+            if project.userId != user_id:
+                return {"success": False, "error": "Unauthorized"}
+
+            # Verify suggestion exists in project
+            suggestion = await prisma.aisuggestion.find_unique(where={"id": suggestion_id})
+            if not suggestion or suggestion.projectId != project_id:
+                return {"success": False, "error": "Suggestion not found"}
+
+            updated = await prisma.aisuggestion.update(
+                where={"id": suggestion_id},
+                data={"status": status}
+            )
+            return {
+                "success": True,
+                "response": updated
+            }
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+    @staticmethod
     async def create_requirement(
         project_id: str,
         user_id: str,
@@ -387,7 +413,8 @@ class ProjectsService:
         description: Optional[str] = None,
         requirement_id: Optional[str] = None,
         priority: Optional[TaskPriority] = None,
-        status: Optional[TaskStatus] = None
+        status: Optional[TaskStatus] = None,
+        approval_status: Optional[TaskApprovalStatus] = None
     ) -> dict:
         try:
             # Verify ownership
@@ -413,6 +440,8 @@ class ProjectsService:
                 update_data["priority"] = priority
             if status is not None:
                 update_data["status"] = status
+            if approval_status is not None:
+                update_data["approvalStatus"] = approval_status
 
             updated = await prisma.task.update(
                 where={"id": task_id},
@@ -469,7 +498,14 @@ class ProjectsService:
             return {"success": False, "error": str(e)}
 
     @staticmethod
-    async def resolve_conflict(project_id: str, conflict_id: str, user_id: str, status: ConflictStatus) -> dict:
+    async def resolve_conflict(
+        project_id: str,
+        conflict_id: str,
+        user_id: str,
+        status: ConflictStatus,
+        resolution_note: Optional[str] = None,
+        resolved_winner_id: Optional[str] = None
+    ) -> dict:
         try:
             # Verify ownership
             project = await prisma.project.find_unique(where={"id": project_id})
@@ -483,10 +519,55 @@ class ProjectsService:
             if not conflict or conflict.projectId != project_id:
                 return {"success": False, "error": "Conflict not found"}
 
+            update_data = {"status": status}
+            note_text = resolution_note
+            if resolved_winner_id:
+                winner_str = f"Resolved Winner: {resolved_winner_id}"
+                note_text = f"{resolution_note} ({winner_str})" if resolution_note else winner_str
+
+            if note_text:
+                if hasattr(conflict, "resolutionNote"):
+                    update_data["resolutionNote"] = note_text
+                else:
+                    update_data["aiRecommendation"] = note_text
+
+            if hasattr(conflict, "resolvedWinnerId") and resolved_winner_id:
+                update_data["resolvedWinnerId"] = resolved_winner_id
+
             updated = await prisma.requirementconflict.update(
                 where={"id": conflict_id},
-                data={"status": status}
+                data=update_data
             )
+
+            # Unflag isConflicted on involved requirements if resolved
+            if status == ConflictStatus.RESOLVED:
+                involved_req_ids = [conflict.requirementId, conflict.conflictingRequirementId]
+                for req_id in involved_req_ids:
+                    if req_id:
+                        # Check if requirement still has other active conflicts
+                        other_active = await prisma.requirementconflict.find_first(
+                            where={
+                                "id": {"not": conflict_id},
+                                "status": ConflictStatus.ACTIVE,
+                                "OR": [
+                                    {"requirementId": req_id},
+                                    {"conflictingRequirementId": req_id}
+                                ]
+                            }
+                        )
+                        if not other_active:
+                            await prisma.requirement.update(
+                                where={"id": req_id},
+                                data={"isConflicted": False}
+                            )
+            elif status == ConflictStatus.ACTIVE:
+                for req_id in [conflict.requirementId, conflict.conflictingRequirementId]:
+                    if req_id:
+                        await prisma.requirement.update(
+                            where={"id": req_id},
+                            data={"isConflicted": True}
+                        )
+
             return {
                 "success": True,
                 "response": updated

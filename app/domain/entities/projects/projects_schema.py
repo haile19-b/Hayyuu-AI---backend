@@ -105,6 +105,9 @@ class AISuggestionResponse(BaseModel):
     class Config:
         from_attributes = True
 
+class UpdateSuggestionRequest(BaseModel):
+    status: SuggestionStatus
+
 class CreateRequirementRequest(BaseModel):
     title: str = Field(..., min_length=1, max_length=200)
     description: str
@@ -132,6 +135,7 @@ class UpdateTaskRequest(BaseModel):
     requirementId: Optional[str] = None
     priority: Optional[TaskPriority] = None
     status: Optional[TaskStatus] = None
+    approvalStatus: Optional[TaskApprovalStatus] = None
 
 class ConflictResponse(BaseModel):
     id: str
@@ -141,6 +145,8 @@ class ConflictResponse(BaseModel):
     severity: ConflictSeverity
     description: str
     aiRecommendation: Optional[str] = None
+    resolutionNote: Optional[str] = None
+    resolvedWinnerId: Optional[str] = None
     status: ConflictStatus
     createdAt: datetime.datetime
     updatedAt: datetime.datetime
@@ -150,6 +156,8 @@ class ConflictResponse(BaseModel):
 
 class ResolveConflictRequest(BaseModel):
     status: ConflictStatus
+    resolutionNote: Optional[str] = None
+    resolvedWinnerId: Optional[str] = None
 
 # GitHub Integration Schemas
 class GitHubInstallUrlResponse(BaseModel):

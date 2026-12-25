@@ -4,6 +4,7 @@ from prisma.enums import ProjectStatus
 from app.domain.entities.projects.projects_schema import (
     ApiResponse, CreateProjectRequest, UpdateProjectRequest, ProjectResponse,
     DocumentResponse, RequirementResponse, TaskResponse, AISuggestionResponse,
+    UpdateSuggestionRequest,
     CreateRequirementRequest, UpdateRequirementRequest, CreateTaskRequest, UpdateTaskRequest,
     ConflictResponse, ResolveConflictRequest
 )
@@ -134,6 +135,25 @@ async def get_project_suggestions(
     if not result.get("success"):
         err = result.get("error")
         if err == "Project not found":
+            response.status_code = status.HTTP_404_NOT_FOUND
+        elif err == "Unauthorized":
+            response.status_code = status.HTTP_403_FORBIDDEN
+        else:
+            response.status_code = status.HTTP_400_BAD_REQUEST
+    return result
+
+@router.put("/{project_id}/suggestions/{suggestion_id}", response_model=ApiResponse[AISuggestionResponse])
+async def update_suggestion_status(
+    project_id: str,
+    suggestion_id: str,
+    body: UpdateSuggestionRequest,
+    response: Response,
+    credentials = Depends(auth_middleware)
+):
+    result = await ProjectsController.update_suggestion_status(project_id, suggestion_id, body, credentials)
+    if not result.get("success"):
+        err = result.get("error")
+        if err in ("Project not found", "Suggestion not found"):
             response.status_code = status.HTTP_404_NOT_FOUND
         elif err == "Unauthorized":
             response.status_code = status.HTTP_403_FORBIDDEN
